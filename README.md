@@ -1,6 +1,6 @@
 # 秦迹
 
-> 山海线 Outrline 复刻：一款离线可用的户外轨迹记录 Android App，基于 Tauri 2 + React 19 + Rust 构建。
+> 一款离线可用的户外轨迹记录 Android App，基于 Tauri 2 + React 19 + Rust 构建。
 
 [![Release](https://img.shields.io/github/v/release/xuanqingdaoren/qinji?color=2E6B4F)](https://github.com/xuanqingdaoren/qinji/releases)
 ![Platform](https://img.shields.io/badge/platform-Android%20arm64-2E6B4F)
