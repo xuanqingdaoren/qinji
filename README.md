@@ -10,7 +10,7 @@
 
 最新安装包见 [GitHub Releases](https://github.com/xuanqingdaoren/qinji/releases)：
 
-- `秦迹-v0.1.0-arm64.apk`（Android 8.0+，arm64-v8a）
+- `qinji-v0.1.0-arm64.apk`（Android 8.0+，arm64-v8a）
 
 <p align="center">
   <img src="docs/images/settings.png" width="260" alt="设置页" />
