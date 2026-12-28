@@ -1,0 +1,39 @@
+[package]
+name = "qinji"
+version = "0.1.0"
+description = "秦迹 · 轨迹记录与收藏"
+authors = ["QinJi"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "qinji_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-geolocation = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+roxmltree = "0.20"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+thiserror = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"
+
+# MSVC 在包含中文的工程路径下编译 sqlite3.c 时，调试信息会触发 D8050。
+# 该包无需调试信息，关闭后可正常编译。
+[profile.dev.package.libsqlite3-sys]
+debug = false

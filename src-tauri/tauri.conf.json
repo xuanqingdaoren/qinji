@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "秦迹",
+  "version": "0.1.0",
+  "identifier": "com.qinji.outrline",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "秦迹",
+        "width": 430,
+        "height": 900,
+        "minWidth": 360,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: qinji-offline: https://tiles.openfreemap.org https://server.arcgisonline.com https://tile.openstreetmap.de; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost qinji-offline: https://tiles.openfreemap.org https://*.openfreemap.org https://server.arcgisonline.com https://tile.openstreetmap.de https://geo.datav.aliyun.com https://routing.openstreetmap.de https://router.project-osrm.org http://localhost:* ws://localhost:*; worker-src 'self' blob:; child-src 'self' blob:; media-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}
