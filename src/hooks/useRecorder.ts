@@ -44,7 +44,7 @@ const PARTIAL_MATCH_DELAY_MS: Record<Activity, number> = {
 
 interface MatchState {
   chunks: Map<number, LngLat[]>;
-  partial: { start: number; coords: LngLat[] | null } | null;
+  partial: { start: number; coords: LngLat[] | null; matchedCount: number } | null;
   timer: number | null;
   chain: Promise<void>;
   generation: number;
@@ -86,6 +86,11 @@ function buildMatchedGeometry(points: TrackPoint[], state: MatchState): LngLat[]
   if (start < points.length) {
     if (state.partial && state.partial.start === start && state.partial.coords) {
       append(state.partial.coords);
+      // 匹配完成后新采集的点还没有参与吸附，直接补在末尾，保证实时路线始终跟到当前位置
+      const covered = Math.min(points.length, state.partial.matchedCount);
+      if (covered < points.length) {
+        append(rawCoords(points.slice(covered)));
+      }
     } else {
       append(rawCoords(points.slice(start)));
     }
@@ -301,13 +306,13 @@ export function useRecorder(): RecorderApi {
         const matched = await matchPointsToRoads(tail, activity, signal);
         if (state.generation !== gen) return null;
         if (matched) {
-          state.partial = { start, coords: matched };
+          state.partial = { start, coords: matched, matchedCount: currentPoints.length };
           state.matchedAny = true;
         } else if (final || !state.partial || state.partial.start !== start) {
-          state.partial = { start, coords: null };
+          state.partial = { start, coords: null, matchedCount: currentPoints.length };
         }
       } else {
-        state.partial = { start, coords: null };
+        state.partial = { start, coords: null, matchedCount: currentPoints.length };
       }
       if (state.generation !== gen) return null;
       state.lastMatchedCount = currentPoints.length;
@@ -359,6 +364,12 @@ export function useRecorder(): RecorderApi {
       if (enriched.accuracy && enriched.accuracy > 120) return;
       const next = [...current, enriched];
       setPointsSafe(next);
+      // 已有贴路结果时立即刷新折线：已匹配部分保持贴路，新点先按原始坐标接到末尾
+      const matchState = matchRef.current;
+      if (matchState.matchedAny) {
+        const liveGeometry = buildMatchedGeometry(next, matchState);
+        if (liveGeometry && mountedRef.current) setRouteGeometry(liveGeometry);
+      }
       bufferRef.current.push(enriched);
       if (enriched.accuracy !== null && enriched.accuracy !== undefined) {
         if (enriched.accuracy <= 25) setGps("good");

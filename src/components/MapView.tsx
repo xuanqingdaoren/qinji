@@ -4,7 +4,7 @@ import * as maplibregl from "maplibre-gl";
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { Activity, TrackAnnotation, TrackPoint } from "../types";
-import { drawRouteOnCanvas, pointAtProgress } from "../lib/route";
+import { drawRouteOnCanvas } from "../lib/route";
 import { ensureOfflineProtocol, hasOfflineTiles } from "../lib/offline";
 import type { LngLat } from "../lib/mapMatch";
 import { setActiveMap } from "../lib/mapRef";
@@ -62,6 +62,67 @@ function emptyRoute(): RouteFeatureCollection {
 /** 离线图层在线/断网使用不同瓦片源，需要按网络状态区分已应用样式。 */
 function styleKey(id: MapStyleId, dynasty: HistoryDynasty, online: boolean): string {
   return id === "offline" ? `offline:${online ? "online" : "cached"}` : `${id}:${dynasty}`;
+}
+
+function geoDistance(a: LngLat, b: LngLat): number {
+  const lat1 = (a[1] * Math.PI) / 180;
+  const lat2 = (b[1] * Math.PI) / 180;
+  const dLat = ((b[1] - a[1]) * Math.PI) / 180;
+  const dLon = ((b[0] - a[0]) * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * 6371008.8 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** 按累计路程截取折线前 progress 比例的部分，用于回放时逐段绘制路线。 */
+function sliceCoordinates(coords: LngLat[], progress: number): LngLat[] {
+  if (coords.length < 2) return coords.slice();
+  const clamped = Math.max(0, Math.min(1, progress));
+  const segments: number[] = [];
+  let total = 0;
+  for (let i = 1; i < coords.length; i += 1) {
+    const d = geoDistance(coords[i - 1], coords[i]);
+    segments.push(d);
+    total += d;
+  }
+  if (total <= 0) {
+    const index = Math.min(
+      coords.length - 1,
+      Math.max(0, Math.floor(clamped * (coords.length - 1))),
+    );
+    return coords.slice(0, index + 1);
+  }
+  let target = total * clamped;
+  const result: LngLat[] = [coords[0]];
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (clamped > 0 && (target >= segment || i === segments.length - 1)) {
+      result.push(coords[i + 1]);
+      target -= segment;
+    } else {
+      const ratio = segment > 0 ? Math.max(0, target / segment) : 0;
+      const a = coords[i];
+      const b = coords[i + 1];
+      result.push([a[0] + (b[0] - a[0]) * ratio, a[1] + (b[1] - a[1]) * ratio]);
+      break;
+    }
+  }
+  return result;
+}
+
+function lineData(coords: LngLat[]): RouteFeatureCollection {
+  if (coords.length < 2) return emptyRoute();
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: { type: "LineString", coordinates: coords },
+      },
+    ],
+  };
 }
 
 function makeNode(className: string): HTMLDivElement {
@@ -165,6 +226,11 @@ export default function MapView({
   const pendingFitRef = useRef<HistoryDynasty | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const outlineRef = useRef(outlineColorFor(styleId));
+  const lastRouteInputsRef = useRef<{
+    points: TrackPoint[];
+    geometry: LngLat[] | null;
+  } | null>(null);
+  const replayModeRef = useRef<boolean | null>(null);
   const applyRef = useRef<() => void>(() => undefined);
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -310,12 +376,50 @@ export default function MapView({
               paint: { "line-color": strokeRef.current, "line-width": 6.5 },
             });
           }
+          if (!map.getSource("route-progress")) {
+            map.addSource("route-progress", { type: "geojson", data: emptyRoute() });
+          }
+          if (!map.getLayer("route-progress-outline")) {
+            map.addLayer({
+              id: "route-progress-outline",
+              type: "line",
+              source: "route-progress",
+              layout: { "line-cap": "round", "line-join": "round" },
+              paint: {
+                "line-color": outlineRef.current,
+                "line-width": 11,
+                "line-opacity": 0.95,
+              },
+            });
+          }
+          if (!map.getLayer("route-progress-line")) {
+            map.addLayer({
+              id: "route-progress-line",
+              type: "line",
+              source: "route-progress",
+              layout: { "line-cap": "round", "line-join": "round" },
+              paint: { "line-color": strokeRef.current, "line-width": 6.5 },
+            });
+          }
           if (map.getLayer("route-line")) {
             map.setPaintProperty("route-line", "line-color", strokeRef.current);
           }
           if (map.getLayer("route-outline")) {
             map.setPaintProperty("route-outline", "line-color", outlineRef.current);
           }
+          if (map.getLayer("route-progress-line")) {
+            map.setPaintProperty("route-progress-line", "line-color", strokeRef.current);
+          }
+          if (map.getLayer("route-progress-outline")) {
+            map.setPaintProperty(
+              "route-progress-outline",
+              "line-color",
+              outlineRef.current,
+            );
+          }
+          // 样式重建后 source 被重置，需要强制重新写入路线数据
+          lastRouteInputsRef.current = null;
+          replayModeRef.current = null;
           applyRef.current();
           setReady(true);
 
@@ -414,42 +518,56 @@ export default function MapView({
       const coordinates: LngLat[] = hasGeometry
         ? (geometry as LngLat[])
         : current.map((point) => [point.lon, point.lat] as LngLat);
-      const data: RouteFeatureCollection =
-        coordinates.length >= 2
-          ? {
-              type: "FeatureCollection",
-              features: [
-                {
-                  type: "Feature",
-                  properties: {},
-                  geometry: { type: "LineString", coordinates },
-                },
-              ],
-            }
-          : emptyRoute();
-
-      const source = map.getSource("route") as maplibregl.GeoJSONSource | undefined;
-      source?.setData(data as never);
-
-      if (map.getLayer("route-line")) {
-        map.setPaintProperty("route-line", "line-color", strokeRef.current);
+      const data = lineData(coordinates);
+      const lastInputs = lastRouteInputsRef.current;
+      const routeChanged =
+        !lastInputs ||
+        lastInputs.points !== current ||
+        lastInputs.geometry !== geometry;
+      if (routeChanged) {
+        const source = map.getSource("route") as maplibregl.GeoJSONSource | undefined;
+        source?.setData(data as never);
+        lastRouteInputsRef.current = { points: current, geometry };
+        if (map.getLayer("route-line")) {
+          map.setPaintProperty("route-line", "line-color", strokeRef.current);
+        }
+        if (map.getLayer("route-outline")) {
+          map.setPaintProperty("route-outline", "line-color", outlineRef.current);
+        }
       }
-      if (map.getLayer("route-outline")) {
-        map.setPaintProperty("route-outline", "line-color", outlineRef.current);
+
+      // 回放：整条路线淡显，走过的部分用高亮折线逐段绘制
+      const isReplay = currentProgress !== null && currentProgress !== undefined;
+      const progressCoords =
+        isReplay && coordinates.length > 1
+          ? sliceCoordinates(coordinates, currentProgress as number)
+          : [];
+      const progressSource = map.getSource("route-progress") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      progressSource?.setData(lineData(progressCoords) as never);
+      if (replayModeRef.current !== isReplay) {
+        replayModeRef.current = isReplay;
+        if (map.getLayer("route-line")) {
+          map.setPaintProperty("route-line", "line-opacity", isReplay ? 0.25 : 1);
+        }
+        if (map.getLayer("route-outline")) {
+          map.setPaintProperty("route-outline", "line-opacity", isReplay ? 0.32 : 0.95);
+        }
       }
 
       const first = current[0];
       const last = current[current.length - 1];
+      const fallbackFirst: LngLat | null = first ? [first.lon, first.lat] : null;
+      const fallbackLast: LngLat | null = last ? [last.lon, last.lat] : null;
       const firstCoord: LngLat | null = hasGeometry
         ? coordinates[0]
-        : first
-          ? [first.lon, first.lat]
-          : null;
+        : fallbackFirst;
       const lastCoord: LngLat | null = hasGeometry
         ? coordinates[coordinates.length - 1]
-        : last
-          ? [last.lon, last.lat]
-          : null;
+        : fallbackLast;
+      // 实时记录时自身标记与镜头始终跟随最新 GPS 点，避免匹配结果滞后导致位置回跳
+      const liveCoord = fallbackLast ?? lastCoord;
 
       if (firstCoord) {
         if (!startMarkerRef.current) {
@@ -479,16 +597,16 @@ export default function MapView({
               ? bearingBetween(previous, last)
               : 0;
 
-        if (mode === "live") {
+        if (mode === "live" && liveCoord) {
           if (!meMarkerRef.current) {
             meMarkerRef.current = new maplibregl.Marker({
               element: makeMeNode(activityRef.current),
               anchor: "center",
             })
-              .setLngLat(lastCoord)
+              .setLngLat(liveCoord)
               .addTo(map);
           } else {
-            meMarkerRef.current.setLngLat(lastCoord);
+            meMarkerRef.current.setLngLat(liveCoord);
             if (!map.getContainer().contains(meMarkerRef.current.getElement())) {
               meMarkerRef.current.addTo(map);
             }
@@ -514,12 +632,12 @@ export default function MapView({
           meMarkerRef.current = null;
         }
 
-        if (mode === "live") {
+        if (mode === "live" && liveCoord) {
           if (!zoomedRef.current) {
-            map.jumpTo({ center: lastCoord, zoom: 16 });
+            map.jumpTo({ center: liveCoord, zoom: 16 });
             zoomedRef.current = true;
           } else {
-            map.easeTo({ center: lastCoord, duration: 400 });
+            map.easeTo({ center: liveCoord, duration: 400 });
           }
         }
       } else {
@@ -536,21 +654,19 @@ export default function MapView({
         fittedRef.current = true;
       }
 
-      if (currentProgress !== null && currentProgress !== undefined && current.length > 0) {
-        const position = pointAtProgress(current, currentProgress);
-        if (position) {
-          if (!replayMarkerRef.current) {
-            replayMarkerRef.current = new maplibregl.Marker({
-              element: makeNode("replay"),
-              anchor: "center",
-            })
-              .setLngLat([position.lon, position.lat])
-              .addTo(map);
-          } else {
-            replayMarkerRef.current.setLngLat([position.lon, position.lat]);
-            if (!map.getContainer().contains(replayMarkerRef.current.getElement())) {
-              replayMarkerRef.current.addTo(map);
-            }
+      if (isReplay && progressCoords.length > 0) {
+        const replayCoord = progressCoords[progressCoords.length - 1];
+        if (!replayMarkerRef.current) {
+          replayMarkerRef.current = new maplibregl.Marker({
+            element: makeNode("replay"),
+            anchor: "center",
+          })
+            .setLngLat(replayCoord)
+            .addTo(map);
+        } else {
+          replayMarkerRef.current.setLngLat(replayCoord);
+          if (!map.getContainer().contains(replayMarkerRef.current.getElement())) {
+            replayMarkerRef.current.addTo(map);
           }
         }
       } else {

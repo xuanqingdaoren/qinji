@@ -110,10 +110,15 @@ export default function DetailScreen({
 
   useEffect(() => {
     if (!playing) return;
-    const duration = 9000;
+    const startValue = progress ?? 0;
+    const remaining = Math.max(0.0001, 1 - startValue);
+    const duration = Math.max(300, 9000 * remaining);
     const startedAt = performance.now();
     const tick = (now: number) => {
-      const value = Math.min(1, (now - startedAt) / duration);
+      const value = Math.min(
+        1,
+        startValue + ((now - startedAt) / duration) * remaining,
+      );
       setProgress(value);
       if (value < 1) {
         rafRef.current = requestAnimationFrame(tick);
@@ -125,6 +130,8 @@ export default function DetailScreen({
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
+    // 仅在播放状态切换时启动/停止动画，进度值通过闭包快照作为起点
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing]);
 
   const toggleReplay = () => {
