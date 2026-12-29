@@ -28,6 +28,7 @@ export default function RecordScreen({ onFinished, onToast }: RecordScreenProps)
   const prefs = usePrefs();
   const t = useT();
   const [activity, setActivity] = useState<Activity>("walk");
+  const [centerSignal, setCenterSignal] = useState(0);
   const [holdProgress, setHoldProgress] = useState(0);
   const holdRafRef = useRef<number | null>(null);
   const holdStartRef = useRef(0);
@@ -78,7 +79,13 @@ export default function RecordScreen({ onFinished, onToast }: RecordScreenProps)
   }, [status]);
 
   const handleStart = async () => {
+    setCenterSignal((value) => value + 1);
     await start(activity);
+  };
+
+  const handleResumeActive = async () => {
+    setCenterSignal((value) => value + 1);
+    await resumeActive();
   };
 
   const handleFinish = async () => {
@@ -210,7 +217,7 @@ export default function RecordScreen({ onFinished, onToast }: RecordScreenProps)
             <button type="button" className="ghost-btn" onClick={() => void discardActive()}>
               {t("放弃", "Discard")}
             </button>
-            <button type="button" className="solid-btn" onClick={() => void resumeActive()}>
+            <button type="button" className="solid-btn" onClick={() => void handleResumeActive()}>
               {t("继续", "Resume")}
             </button>
           </div>
@@ -226,6 +233,7 @@ export default function RecordScreen({ onFinished, onToast }: RecordScreenProps)
           activity={activity}
           routeGeometry={recorder.routeGeometry}
           autoOffline={active}
+          centerSignal={centerSignal}
         />
 
         <div className="map-overlay-top">

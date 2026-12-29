@@ -3,10 +3,17 @@ import { useEffect, useRef, useState } from "react";
 import * as maplibregl from "maplibre-gl";
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import "maplibre-gl/dist/maplibre-gl.css";
+import {
+  checkPermissions,
+  getCurrentPosition,
+  requestPermissions,
+} from "@tauri-apps/plugin-geolocation";
 import type { Activity, TrackAnnotation, TrackPoint } from "../types";
 import { drawRouteOnCanvas } from "../lib/route";
 import { ensureOfflineProtocol, hasOfflineTiles } from "../lib/offline";
 import type { LngLat } from "../lib/mapMatch";
+import { inTauri } from "../lib/api";
+import { getPrefs } from "../lib/prefs";
 import { setActiveMap } from "../lib/mapRef";
 import {
   dynastyBounds,
@@ -40,6 +47,8 @@ interface MapViewProps {
   routeGeometry?: LngLat[] | null;
   /** 记录轨迹时：断网且本地有离线瓦片则自动切换离线图层 */
   autoOffline?: boolean;
+  /** 递增后重新定位到自身位置（点击开始记录时触发） */
+  centerSignal?: number;
 }
 
 const NO_ANNOTATIONS: TrackAnnotation[] = [];
@@ -181,6 +190,50 @@ function bearingBetween(a: TrackPoint, b: TrackPoint): number {
   return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
 
+/** 获取设备当前位置：Tauri 端走原生定位插件，Web 端回退浏览器定位。 */
+async function fetchCurrentPosition(): Promise<LngLat> {
+  if (inTauri) {
+    const current = await checkPermissions();
+    let permission = current.location;
+    if (permission !== "granted") {
+      const requested = await requestPermissions(["location"]);
+      permission = requested.location;
+    }
+    if (permission !== "granted") {
+      throw new Error("location permission denied");
+    }
+    const position = await Promise.race([
+      getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout: 8000,
+        maximumAge: 1000,
+      }),
+      new Promise<never>((_, reject) => {
+        window.setTimeout(() => reject(new Error("location timeout")), 9000);
+      }),
+    ]);
+    return [position.coords.longitude, position.coords.latitude];
+  }
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error("geolocation unavailable"));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (position) => resolve([position.coords.longitude, position.coords.latitude]),
+      (err) => reject(err),
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 1000 },
+    );
+  });
+}
+
+function makeSelfNode(): HTMLDivElement {
+  const element = document.createElement("div");
+  element.className = "map-self";
+  element.innerHTML = '<span class="map-self-pulse"></span><span class="map-self-dot"></span>';
+  return element;
+}
+
 function makeAnnotationNode(photo: string): HTMLDivElement {
   const element = document.createElement("div");
   element.className = "map-annotation";
@@ -203,6 +256,7 @@ export default function MapView({
   annotations = NO_ANNOTATIONS,
   routeGeometry = null,
   autoOffline = false,
+  centerSignal = 0,
 }: MapViewProps) {
   const styleId = useMapStyle();
   const dynasty = useHistoryDynasty();
@@ -212,6 +266,11 @@ export default function MapView({
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
   const endMarkerRef = useRef<maplibregl.Marker | null>(null);
   const meMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const selfMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const lastSelfCoordRef = useRef<LngLat | null>(null);
+  const locateSeqRef = useRef(0);
+  const initialCenteredRef = useRef(false);
+  const lastCenterSignalRef = useRef(centerSignal);
   const replayMarkerRef = useRef<maplibregl.Marker | null>(null);
   const annotationMarkersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
   const fittedRef = useRef(false);
@@ -236,6 +295,8 @@ export default function MapView({
   const [failed, setFailed] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [locating, setLocating] = useState(false);
+  const [selfLocated, setSelfLocated] = useState(false);
   const [online, setOnline] = useState(
     typeof navigator === "undefined" ? true : navigator.onLine,
   );
@@ -272,6 +333,133 @@ export default function MapView({
       }
     };
   }, []);
+
+  /** 定位到自身位置：记录中有最新轨迹点时直接用；否则实时获取当前定位。 */
+  const focusOnSelf = async () => {
+    const map = mapRef.current;
+    const current = pointsRef.current;
+    const lastPoint = current[current.length - 1];
+    initialCenteredRef.current = true;
+    if (lastPoint) {
+      const coord: LngLat = [lastPoint.lon, lastPoint.lat];
+      lastSelfCoordRef.current = coord;
+      setSelfLocated(true);
+      if (map) {
+        map.flyTo({
+          center: coord,
+          zoom: Math.max(map.getZoom(), 16),
+          duration: 600,
+        });
+      }
+      return;
+    }
+    const seq = locateSeqRef.current + 1;
+    locateSeqRef.current = seq;
+    setLocating(true);
+    try {
+      const coord = await fetchCurrentPosition();
+      if (seq !== locateSeqRef.current) return;
+      lastSelfCoordRef.current = coord;
+      setSelfLocated(true);
+      // 等待定位期间若已经收到轨迹点，由轨迹跟随逻辑负责居中，避免镜头再次跳动
+      if (pointsRef.current.length > 0) return;
+      const currentMap = mapRef.current;
+      if (currentMap && pointsRef.current.length === 0) {
+        if (!selfMarkerRef.current) {
+          selfMarkerRef.current = new maplibregl.Marker({
+            element: makeSelfNode(),
+            anchor: "center",
+          })
+            .setLngLat(coord)
+            .addTo(currentMap);
+        } else {
+          selfMarkerRef.current.setLngLat(coord);
+          if (!currentMap.getContainer().contains(selfMarkerRef.current.getElement())) {
+            selfMarkerRef.current.addTo(currentMap);
+          }
+        }
+      }
+      if (currentMap) {
+        currentMap.flyTo({
+          center: coord,
+          zoom: Math.max(currentMap.getZoom(), 16),
+          duration: 600,
+        });
+      }
+    } catch {
+      if (seq !== locateSeqRef.current) return;
+      const fallback = lastSelfCoordRef.current;
+      if (fallback && mapRef.current) {
+        mapRef.current.flyTo({
+          center: fallback,
+          zoom: Math.max(mapRef.current.getZoom(), 16),
+          duration: 600,
+        });
+      }
+      showNotice(
+        getPrefs().language === "en"
+          ? "Unable to get your location. Check location permission and try again."
+          : "无法获取当前位置，请检查定位权限或到空旷处重试",
+      );
+    } finally {
+      if (seq === locateSeqRef.current) setLocating(false);
+    }
+  };
+
+  // 点击开始记录后立即定位到自身位置，并重置首次跟随缩放
+  useEffect(() => {
+    if (!ready) return;
+    if (centerSignal === lastCenterSignalRef.current) return;
+    lastCenterSignalRef.current = centerSignal;
+    zoomedRef.current = false;
+    void focusOnSelf();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [centerSignal, ready]);
+
+  // 未开始记录时自动显示自身当前位置（已授权时静默获取）
+  useEffect(() => {
+    if (mode !== "live" || !ready) return;
+    if (pointsRef.current.length > 0 || centerSignal > 0) return;
+    let cancelled = false;
+    const run = async () => {
+      try {
+        if (inTauri) {
+          const permissions = await checkPermissions();
+          if (permissions.location !== "granted") return;
+        }
+        const coord = await fetchCurrentPosition();
+        if (cancelled) return;
+        lastSelfCoordRef.current = coord;
+        setSelfLocated(true);
+        const map = mapRef.current;
+        if (!map || pointsRef.current.length > 0) return;
+        if (!selfMarkerRef.current) {
+          selfMarkerRef.current = new maplibregl.Marker({
+            element: makeSelfNode(),
+            anchor: "center",
+          })
+            .setLngLat(coord)
+            .addTo(map);
+        } else {
+          selfMarkerRef.current.setLngLat(coord);
+          if (!map.getContainer().contains(selfMarkerRef.current.getElement())) {
+            selfMarkerRef.current.addTo(map);
+          }
+        }
+        if (!initialCenteredRef.current) {
+          initialCenteredRef.current = true;
+          map.jumpTo({ center: coord, zoom: Math.max(map.getZoom(), 16) });
+        }
+      } catch {
+        // 未授权或定位失败时保持默认视图，用户可点击定位按钮重试
+      }
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, ready]);
 
   useEffect(() => {
     const handleOnline = () => setOnline(true);
@@ -457,12 +645,14 @@ export default function MapView({
       startMarkerRef.current?.remove();
       endMarkerRef.current?.remove();
       meMarkerRef.current?.remove();
+      selfMarkerRef.current?.remove();
       replayMarkerRef.current?.remove();
       for (const marker of annotationMarkersRef.current.values()) marker.remove();
       annotationMarkersRef.current.clear();
       startMarkerRef.current = null;
       endMarkerRef.current = null;
       meMarkerRef.current = null;
+      selfMarkerRef.current = null;
       replayMarkerRef.current = null;
       setActiveMap(null);
       map?.remove();
@@ -614,6 +804,10 @@ export default function MapView({
           updateMeMarker(meMarkerRef.current, activityRef.current, heading);
           endMarkerRef.current?.remove();
           endMarkerRef.current = null;
+          selfMarkerRef.current?.remove();
+          selfMarkerRef.current = null;
+          lastSelfCoordRef.current = liveCoord;
+          initialCenteredRef.current = true;
         } else {
           if (!endMarkerRef.current) {
             endMarkerRef.current = new maplibregl.Marker({
@@ -630,6 +824,8 @@ export default function MapView({
           }
           meMarkerRef.current?.remove();
           meMarkerRef.current = null;
+          selfMarkerRef.current?.remove();
+          selfMarkerRef.current = null;
         }
 
         if (mode === "live" && liveCoord) {
@@ -645,6 +841,24 @@ export default function MapView({
         endMarkerRef.current = null;
         meMarkerRef.current?.remove();
         meMarkerRef.current = null;
+        if (mode === "live" && lastSelfCoordRef.current) {
+          if (!selfMarkerRef.current) {
+            selfMarkerRef.current = new maplibregl.Marker({
+              element: makeSelfNode(),
+              anchor: "center",
+            })
+              .setLngLat(lastSelfCoordRef.current)
+              .addTo(map);
+          } else {
+            selfMarkerRef.current.setLngLat(lastSelfCoordRef.current);
+            if (!map.getContainer().contains(selfMarkerRef.current.getElement())) {
+              selfMarkerRef.current.addTo(map);
+            }
+          }
+        } else {
+          selfMarkerRef.current?.remove();
+          selfMarkerRef.current = null;
+        }
       }
 
       if (mode === "detail" && !fittedRef.current && coordinates.length > 1) {
@@ -793,6 +1007,37 @@ export default function MapView({
       )}
       {!failed && mode !== "detail" && (
         <MapStylePicker onPickHistory={handleHistoryPick} />
+      )}
+      {!failed && mode === "live" && (
+        <button
+          type="button"
+          className={`map-locate-btn ${locating ? "locating" : ""} ${selfLocated ? "active" : ""}`}
+          onClick={() => void focusOnSelf()}
+          disabled={locating}
+          aria-label={
+            getPrefs().language === "en" ? "Show my location" : "显示我的位置"
+          }
+          title={getPrefs().language === "en" ? "Show my location" : "显示我的位置"}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2" fill="currentColor" />
+            <circle
+              cx="12"
+              cy="12"
+              r="6.6"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+            />
+            <path
+              d="M12 2.4v3.1M12 18.5v3.1M2.4 12h3.1M18.5 12h3.1"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
       )}
     </div>
   );
