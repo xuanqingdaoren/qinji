@@ -13,7 +13,7 @@
 
 最新安装包见 [GitHub Releases](https://github.com/xuanqingdaoren/qinji/releases)：
 
-- `qinji-v0.1.1-arm64.apk`（Android 8.0 及以上，arm64 设备）
+- `qinji-v0.1.2-arm64.apk`（Android 8.0 及以上，arm64 设备）
 
 ## 软件截图
 
@@ -60,6 +60,7 @@
 ### 照片标注与分享
 
 - 导入照片时会读取拍摄时间，在轨迹上生成对应的标注点，并支持编辑照片与备注。
+- 支持 JPG、PNG、HEIC / HEIF 等常见照片格式，HEIC 照片会自动转换后导入。
 - 分享海报提供经典纯色、毛玻璃、车牌三种路牌样式。
 - 自由贴纸为透明背景，透明度可在 20%–100% 之间调整。
 - 自定义照片分享保留原始尺寸、原始比例和原始格式，不做压缩缩放。

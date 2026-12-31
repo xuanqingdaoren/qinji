@@ -467,7 +467,7 @@ export default function DetailScreen({
           <input
             ref={photoRef}
             type="file"
-            accept="image/*"
+            accept="image/*,.heic,.heif"
             multiple
             className="hidden-input"
             onChange={(event) => {

@@ -127,6 +127,8 @@ function parseExifDate(value: string): number | null {
   return Number.isFinite(ts) ? ts : null;
 }
 
+import heic2any from "heic2any";
+
 interface DecodedImage {
   source: CanvasImageSource;
   width: number;
@@ -210,6 +212,41 @@ async function decodeImage(file: File): Promise<{ decoded: DecodedImage; objectU
   };
 }
 
+const HEIC_BRANDS = ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"];
+
+/** 通过扩展名、MIME 或文件头识别 HEIC / HEIF，兼容被改名为 .jpg 的照片。 */
+export async function isHeicFile(file: File): Promise<boolean> {
+  const type = file.type.toLowerCase();
+  if (
+    type === "image/heic" ||
+    type === "image/heif" ||
+    type === "image/heic-sequence" ||
+    type === "image/heif-sequence" ||
+    /\.(heic|heif)$/i.test(file.name)
+  ) {
+    return true;
+  }
+  try {
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    if (head.length < 12) return false;
+    const box = String.fromCharCode(head[4], head[5], head[6], head[7]);
+    const brand = String.fromCharCode(head[8], head[9], head[10], head[11]);
+    return box === "ftyp" && HEIC_BRANDS.includes(brand);
+  } catch {
+    return false;
+  }
+}
+
+async function convertHeicToJpeg(file: File): Promise<File> {
+  const result = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.92 });
+  const blob = Array.isArray(result) ? result[0] : result;
+  if (!blob) throw new Error("HEIC 图片转换失败");
+  return new File([blob], `${file.name.replace(/\.(heic|heif)$/i, "")}.jpg`, {
+    type: "image/jpeg",
+    lastModified: file.lastModified,
+  });
+}
+
 /** 压缩成适合本机存储与分享的 JPEG data URL。 */
 export async function compressImage(
   file: File,
@@ -218,7 +255,21 @@ export async function compressImage(
 ): Promise<string> {
   let loaded: { decoded: DecodedImage; objectUrl: string | null } | null = null;
   try {
-    loaded = await decodeImage(file);
+    let source = file;
+    let heic = false;
+    try {
+      heic = await isHeicFile(file);
+      if (heic) source = await convertHeicToJpeg(file);
+    } catch {
+      // 转换失败时继续尝试浏览器原生解码
+      source = file;
+    }
+    try {
+      loaded = await decodeImage(source);
+    } catch (decodeError) {
+      if (heic) throw new Error("HEIC 图片读取失败，请尝试转换为 JPG 后重试");
+      throw decodeError;
+    }
     const { decoded } = loaded;
     const scale = Math.min(1, maxSize / Math.max(decoded.width, decoded.height));
     const width = Math.max(1, Math.round(decoded.width * scale));
@@ -238,10 +289,13 @@ export async function compressImage(
     return result;
   } catch (err) {
     const detail = err instanceof Error ? err.message : "";
-    if (detail.includes("处理") || detail.includes("尺寸") || detail.includes("解码")) {
-      throw new Error(`${detail}，请尝试使用 JPG 或 PNG 格式的图片`);
+    if (detail.includes("HEIC")) {
+      throw new Error(detail);
     }
-    throw new Error("图片读取失败，请尝试使用 JPG 或 PNG 格式的图片");
+    if (detail.includes("处理") || detail.includes("尺寸") || detail.includes("解码")) {
+      throw new Error(`${detail}，请尝试使用 JPG、PNG 或 HEIC 格式的图片`);
+    }
+    throw new Error("图片读取失败，请尝试使用 JPG、PNG 或 HEIC 格式的图片");
   } finally {
     if (loaded) {
       loaded.decoded.close?.();
