@@ -148,36 +148,66 @@ export default function DetailScreen({
     setImportingPhotos(true);
     try {
       const added: TrackAnnotation[] = [];
+      const failures: string[] = [];
       let mismatch = false;
       for (const file of files) {
-        const ts = await readImageTime(file);
-        const point = nearestPoint(track.points, ts);
-        if (!point) continue;
-        if (Math.abs(point.ts - ts) > 30 * 60 * 1000) mismatch = true;
-        const photo = await compressImage(file);
-        const annotation = await api.addAnnotation(
-          track.id,
-          ts,
-          point.lat,
-          point.lon,
-          photo,
+        try {
+          const ts = await readImageTime(file);
+          const point = nearestPoint(track.points, ts);
+          if (!point) throw new Error("轨迹中没有可用的路径点");
+          if (Math.abs(point.ts - ts) > 30 * 60 * 1000) mismatch = true;
+          const photo = await compressImage(file);
+          let annotation: TrackAnnotation;
+          try {
+            annotation = await api.addAnnotation(
+              track.id,
+              ts,
+              point.lat,
+              point.lon,
+              photo,
+            );
+          } catch {
+            // 部分机型单次传递较大的图片数据会失败，压缩得更小后重试一次
+            const smaller = await compressImage(file, 960, 0.7);
+            annotation = await api.addAnnotation(
+              track.id,
+              ts,
+              point.lat,
+              point.lon,
+              smaller,
+            );
+          }
+          added.push(annotation);
+        } catch (err) {
+          const name = file.name || "图片";
+          const reason = err instanceof Error ? err.message : "导入失败";
+          failures.push(`${name}：${reason}`);
+        }
+      }
+      if (added.length > 0) {
+        setAnnotations((current) =>
+          [...current, ...added].sort((a, b) => a.ts - b.ts),
         );
-        added.push(annotation);
       }
       if (added.length === 0) {
-        onToast("没有找到可用的照片");
+        onToast(
+          failures.length > 0
+            ? `照片导入失败：${failures[0].slice(0, 80)}`
+            : "没有找到可用的照片",
+        );
         return;
       }
-      setAnnotations((current) =>
-        [...current, ...added].sort((a, b) => a.ts - b.ts),
-      );
+      if (failures.length > 0) {
+        onToast(
+          `已标注 ${added.length} 张，${failures.length} 张失败：${failures[0].slice(0, 60)}`,
+        );
+        return;
+      }
       onToast(
         mismatch
           ? `已标注 ${added.length} 张照片，部分照片时间与轨迹相差较大`
           : `已标注 ${added.length} 张照片`,
       );
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "照片标注失败");
     } finally {
       setImportingPhotos(false);
     }
@@ -441,9 +471,15 @@ export default function DetailScreen({
             multiple
             className="hidden-input"
             onChange={(event) => {
-              const files = Array.from(event.target.files ?? []);
-              if (files.length) void addPhotoAnnotations(files);
-              event.target.value = "";
+              const input = event.currentTarget;
+              const files = Array.from(input.files ?? []);
+              if (files.length) {
+                void addPhotoAnnotations(files).finally(() => {
+                  input.value = "";
+                });
+              } else {
+                input.value = "";
+              }
             }}
           />
           <button

@@ -2,7 +2,8 @@
 export async function readImageTime(file: File): Promise<number> {
   if (file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name)) {
     try {
-      const buffer = await file.arrayBuffer();
+      // 只读取文件头部，避免大图整份载入内存导致卡顿或失败
+      const buffer = await file.slice(0, 512 * 1024).arrayBuffer();
       const parsed = readJpegExifTime(buffer);
       if (parsed) return parsed;
     } catch {
@@ -126,19 +127,102 @@ function parseExifDate(value: string): number | null {
   return Number.isFinite(ts) ? ts : null;
 }
 
-/** 压缩成适合本机存储与分享的 JPEG data URL。 */
-export async function compressImage(file: File, maxSize = 1400): Promise<string> {
-  const url = URL.createObjectURL(file);
+interface DecodedImage {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  close?: () => void;
+}
+
+function loadHtmlImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const element = new Image();
+    element.onload = () => {
+      if (!element.naturalWidth || !element.naturalHeight) {
+        reject(new Error("图片尺寸无效"));
+        return;
+      }
+      resolve(element);
+    };
+    element.onerror = () => reject(new Error("图片解码失败"));
+    element.src = url;
+  });
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") resolve(reader.result);
+      else reject(new Error("图片读取失败"));
+    };
+    reader.onerror = () => reject(new Error("图片读取失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** 依次尝试浏览器原生解码、Blob 地址和 Data URL，兼容部分 WebView 下 Blob 加载失败的情况。 */
+async function decodeImage(file: File): Promise<{ decoded: DecodedImage; objectUrl: string | null }> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          decoded: {
+            source: bitmap,
+            width: bitmap.width,
+            height: bitmap.height,
+            close: () => bitmap.close(),
+          },
+          objectUrl: null,
+        };
+      }
+      bitmap.close();
+    } catch {
+      // 回退到 Image 元素解码
+    }
+  }
+  let objectUrl: string | null = null;
   try {
-    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const element = new Image();
-      element.onload = () => resolve(element);
-      element.onerror = () => reject(new Error("图片读取失败"));
-      element.src = url;
-    });
-    const scale = Math.min(1, maxSize / Math.max(image.width, image.height));
-    const width = Math.max(1, Math.round(image.width * scale));
-    const height = Math.max(1, Math.round(image.height * scale));
+    objectUrl = URL.createObjectURL(file);
+    const image = await loadHtmlImage(objectUrl);
+    return {
+      decoded: {
+        source: image,
+        width: image.naturalWidth || image.width,
+        height: image.naturalHeight || image.height,
+      },
+      objectUrl,
+    };
+  } catch {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+  }
+  const dataUrl = await fileToDataUrl(file);
+  const image = await loadHtmlImage(dataUrl);
+  return {
+    decoded: {
+      source: image,
+      width: image.naturalWidth || image.width,
+      height: image.naturalHeight || image.height,
+    },
+    objectUrl: null,
+  };
+}
+
+/** 压缩成适合本机存储与分享的 JPEG data URL。 */
+export async function compressImage(
+  file: File,
+  maxSize = 1280,
+  quality = 0.8,
+): Promise<string> {
+  let loaded: { decoded: DecodedImage; objectUrl: string | null } | null = null;
+  try {
+    loaded = await decodeImage(file);
+    const { decoded } = loaded;
+    const scale = Math.min(1, maxSize / Math.max(decoded.width, decoded.height));
+    const width = Math.max(1, Math.round(decoded.width * scale));
+    const height = Math.max(1, Math.round(decoded.height * scale));
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
@@ -146,9 +230,22 @@ export async function compressImage(file: File, maxSize = 1400): Promise<string>
     if (!ctx) throw new Error("无法处理图片");
     ctx.fillStyle = "#FFFFFF";
     ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(image, 0, 0, width, height);
-    return canvas.toDataURL("image/jpeg", 0.82);
+    ctx.drawImage(decoded.source, 0, 0, width, height);
+    const result = canvas.toDataURL("image/jpeg", quality);
+    if (!result || !result.startsWith("data:image/") || result.length < 64) {
+      throw new Error("图片处理失败");
+    }
+    return result;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "";
+    if (detail.includes("处理") || detail.includes("尺寸") || detail.includes("解码")) {
+      throw new Error(`${detail}，请尝试使用 JPG 或 PNG 格式的图片`);
+    }
+    throw new Error("图片读取失败，请尝试使用 JPG 或 PNG 格式的图片");
   } finally {
-    URL.revokeObjectURL(url);
+    if (loaded) {
+      loaded.decoded.close?.();
+      if (loaded.objectUrl) URL.revokeObjectURL(loaded.objectUrl);
+    }
   }
 }
