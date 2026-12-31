@@ -13,7 +13,7 @@
 
 最新安装包见 [GitHub Releases](https://github.com/xuanqingdaoren/qinji/releases)：
 
-- `qinji-v0.1.0-arm64.apk`（Android 8.0 及以上，arm64 设备）
+- `qinji-v0.1.1-arm64.apk`（Android 8.0 及以上，arm64 设备）
 
 ## 软件截图
 
