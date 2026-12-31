@@ -1,3 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
+import heic2any from "heic2any";
+
 /** 从 JPEG 的 EXIF 中读取拍摄时间；读不到时回退到文件修改时间。 */
 export async function readImageTime(file: File): Promise<number> {
   if (file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name)) {
@@ -127,8 +130,6 @@ function parseExifDate(value: string): number | null {
   return Number.isFinite(ts) ? ts : null;
 }
 
-import heic2any from "heic2any";
-
 interface DecodedImage {
   source: CanvasImageSource;
   width: number;
@@ -237,8 +238,104 @@ export async function isHeicFile(file: File): Promise<boolean> {
   }
 }
 
+const canUseNativeHeic =
+  typeof window !== "undefined" &&
+  "__TAURI_INTERNALS__" in window &&
+  typeof navigator !== "undefined" &&
+  /Android/i.test(navigator.userAgent);
+
+const nativeHeicCache = new WeakMap<File, Map<string, Promise<string | null>>>();
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const partSize = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += partSize) {
+    const part = bytes.subarray(offset, Math.min(bytes.length, offset + partSize));
+    binary += String.fromCharCode.apply(null, part as unknown as number[]);
+  }
+  return btoa(binary);
+}
+
+async function uploadHeicChunks(file: File): Promise<void> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const chunkSize = 512 * 1024;
+  const total = Math.max(1, Math.ceil(bytes.length / chunkSize));
+  for (let index = 0; index < total; index += 1) {
+    const chunk = bytes.subarray(
+      index * chunkSize,
+      Math.min(bytes.length, (index + 1) * chunkSize),
+    );
+    await invoke<void>("upload_heic_chunk", {
+      index,
+      total,
+      data: bytesToBase64(chunk),
+    });
+  }
+}
+
+async function decodeHeicNative(
+  file: File,
+  maxSize: number,
+  quality: number,
+): Promise<string> {
+  await uploadHeicChunks(file);
+  const result = await invoke<{ dataUrl?: string } | string>("decode_heic_native", {
+    maxSize: Math.round(maxSize),
+    quality: Math.round(quality * 100),
+  });
+  const dataUrl = typeof result === "string" ? result : result?.dataUrl;
+  if (!dataUrl || !dataUrl.startsWith("data:image/") || dataUrl.length < 64) {
+    throw new Error("HEIC 图片读取失败");
+  }
+  return dataUrl;
+}
+
+/** Android 上优先使用原生解码并按目标尺寸下采样，失败时返回 null 交给前端兜底。 */
+function decodeHeicNativeCached(
+  file: File,
+  maxSize: number,
+  quality: number,
+): Promise<string | null> {
+  if (!canUseNativeHeic) return Promise.resolve(null);
+  const key = `${Math.round(maxSize)}:${Math.round(quality * 100)}`;
+  let cache = nativeHeicCache.get(file);
+  if (!cache) {
+    cache = new Map();
+    nativeHeicCache.set(file, cache);
+  }
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const task = withTimeout(
+    decodeHeicNative(file, maxSize, quality),
+    20000,
+    "HEIC 图片读取超时",
+  ).catch(() => null);
+  cache.set(key, task);
+  return task;
+}
+
 async function convertHeicToJpeg(file: File): Promise<File> {
-  const result = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.92 });
+  const result = await withTimeout(
+    heic2any({ blob: file, toType: "image/jpeg", quality: 0.92 }),
+    30000,
+    "HEIC 图片读取超时，请转换为 JPG 后重试",
+  );
   const blob = Array.isArray(result) ? result[0] : result;
   if (!blob) throw new Error("HEIC 图片转换失败");
   return new File([blob], `${file.name.replace(/\.(heic|heif)$/i, "")}.jpg`, {
@@ -254,15 +351,25 @@ export async function compressImage(
   quality = 0.8,
 ): Promise<string> {
   let loaded: { decoded: DecodedImage; objectUrl: string | null } | null = null;
+  let heic = false;
   try {
+    heic = await isHeicFile(file);
+    if (heic) {
+      const nativeDataUrl = await decodeHeicNativeCached(file, maxSize, quality);
+      if (nativeDataUrl) return nativeDataUrl;
+    }
     let source = file;
-    let heic = false;
-    try {
-      heic = await isHeicFile(file);
-      if (heic) source = await convertHeicToJpeg(file);
-    } catch {
-      // 转换失败时继续尝试浏览器原生解码
-      source = file;
+    if (heic) {
+      try {
+        source = await convertHeicToJpeg(file);
+      } catch (conversionError) {
+        const reason = conversionError instanceof Error ? conversionError.message : "";
+        throw new Error(
+          reason.includes("超时")
+            ? reason
+            : "HEIC 图片读取失败，请尝试转换为 JPG 后重试",
+        );
+      }
     }
     try {
       loaded = await decodeImage(source);

@@ -3,6 +3,7 @@ mod db;
 mod eggs;
 mod error;
 mod gpxio;
+mod image;
 mod models;
 mod track;
 mod tracking;
@@ -18,6 +19,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_geolocation::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(image::init())
         .plugin(tracking::init())
         .setup(|app| {
             let data_dir = app
@@ -54,6 +56,8 @@ pub fn run() {
             commands::save_gpx_to_documents,
             commands::save_poster,
             commands::get_stats,
+            image::upload_heic_chunk,
+            image::decode_heic_native,
             tracking::start_tracking_bg,
             tracking::stop_tracking_bg,
         ])

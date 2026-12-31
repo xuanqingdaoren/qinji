@@ -67,6 +67,7 @@ export default function DetailScreen({
   const [egg, setEgg] = useState<EggSign | null>(null);
   const [annotations, setAnnotations] = useState<TrackAnnotation[]>([]);
   const [importingPhotos, setImportingPhotos] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -146,11 +147,14 @@ export default function DetailScreen({
   const addPhotoAnnotations = async (files: File[]) => {
     if (!track || files.length === 0) return;
     setImportingPhotos(true);
+    setImportProgress({ done: 0, total: files.length });
     try {
       const added: TrackAnnotation[] = [];
       const failures: string[] = [];
       let mismatch = false;
-      for (const file of files) {
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index];
+        setImportProgress({ done: index + 1, total: files.length });
         try {
           const ts = await readImageTime(file);
           const point = nearestPoint(track.points, ts);
@@ -209,6 +213,7 @@ export default function DetailScreen({
           : `已标注 ${added.length} 张照片`,
       );
     } finally {
+      setImportProgress(null);
       setImportingPhotos(false);
     }
   };
@@ -488,7 +493,11 @@ export default function DetailScreen({
             disabled={importingPhotos}
             onClick={() => photoRef.current?.click()}
           >
-            {importingPhotos ? "正在读取照片…" : "导入照片并标注"}
+            {importingPhotos
+              ? importProgress
+                ? `正在读取照片 ${importProgress.done}/${importProgress.total}…`
+                : "正在读取照片…"
+              : "导入照片并标注"}
           </button>
 
           {annotations.length > 0 ? (
