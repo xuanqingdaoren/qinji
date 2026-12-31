@@ -54,6 +54,22 @@ pub async fn upload_heic_chunk<R: Runtime>(
 }
 
 #[tauri::command]
+pub async fn read_heic_time<R: Runtime>(app: AppHandle<R>) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<ImageHandle<R>>().0.clone();
+        handle
+            .run_mobile_plugin::<serde_json::Value>("readHeicTime", serde_json::json!({}))
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("当前平台不支持原生时间读取".into())
+    }
+}
+
+#[tauri::command]
 pub async fn decode_heic_native<R: Runtime>(
     app: AppHandle<R>,
     max_size: u32,

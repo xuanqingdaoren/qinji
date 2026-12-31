@@ -57,6 +57,7 @@ pub fn run() {
             commands::save_poster,
             commands::get_stats,
             image::upload_heic_chunk,
+            image::read_heic_time,
             image::decode_heic_native,
             tracking::start_tracking_bg,
             tracking::stop_tracking_bg,
